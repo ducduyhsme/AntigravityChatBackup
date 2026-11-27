@@ -1,0 +1,12 @@
+[package]
+name = "agybak"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agybak-core = { path = "../core" }
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"

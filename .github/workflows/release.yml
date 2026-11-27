@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-desktop-and-cli:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            target: linux-x86_64
+            cli_bin: agybak
+            cli_asset: agybak-linux-x86_64
+          - platform: windows-latest
+            target: windows-x86_64
+            cli_bin: agybak.exe
+            cli_asset: agybak-windows-x86_64.exe
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build CLI binary
+        run: cargo build --release -p agybak
+
+      - name: Stage CLI asset
+        shell: bash
+        run: |
+          mkdir -p release-cli
+          cp "target/release/${{ matrix.cli_bin }}" "release-cli/${{ matrix.cli_asset }}"
+
+      - name: Build Tauri Desktop App & upload release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_name }}
+          releaseName: "Antigravity Backup ${{ github.ref_name }}"
+          releaseBody: "Cross-platform builds for Windows & Linux (Desktop GUI + CLI)."
+          releaseDraft: true
+          prerelease: false
+
+      - name: Upload standalone CLI binary to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-cli/${{ matrix.cli_asset }}
+          draft: true

@@ -1,0 +1,27 @@
+# Rust build outputs
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / Frontend
+/node_modules/
+/dist/
+*.tsbuildinfo
+
+# Tauri generated schemas
+/src-tauri/gen/
+
+# Backup archives & local logs (never commit user chat backups)
+*.agybak
+*.agybak.tmp
+*.log
+
+# OS & Editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.env
+.env.*
