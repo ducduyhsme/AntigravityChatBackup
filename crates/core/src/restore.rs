@@ -1,10 +1,11 @@
 use crate::archive::{
-    extract_and_verify_archive, inspect_archive, BackupProfile,
+    extract_and_verify_archive_with_progress, inspect_archive, BackupProfile,
 };
-use crate::backup::{run_backup, BackupOptions};
+use crate::backup::{run_backup_with_progress, BackupOptions};
 use crate::error::{BackupError, Result};
 use crate::paths::{apply_path_mappings, file_uri_to_display, AntigravityPaths, PathMapping};
 use crate::process::detect_running_antigravity;
+use crate::progress::{emit_step, noop_progress, OperationProgress, ProgressCallback};
 use crate::proto::merge_hub_summaries_proto;
 use crate::sqlite_ops::{
     list_conversations_from_db, merge_summaries_db, rewrite_conversation_db_paths,
@@ -159,6 +160,14 @@ pub fn plan_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Resul
 }
 
 pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Result<RestoreResult> {
+    execute_restore_with_progress(paths, options, &noop_progress)
+}
+
+pub fn execute_restore_with_progress(
+    paths: &AntigravityPaths,
+    options: &RestoreOptions,
+    on_progress: ProgressCallback<'_>,
+) -> Result<RestoreResult> {
     let running = detect_running_antigravity(paths);
     if running.is_running && !options.force_while_running {
         let pids_str = running
@@ -174,10 +183,23 @@ pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Re
 
     // 1. Extract & verify SHA-256 hashes before modifying anything in ~/.gemini/antigravity
     let extracted = tempfile::tempdir()?;
-    let (_manifest, catalog) = extract_and_verify_archive(
+    let (_manifest, catalog) = extract_and_verify_archive_with_progress(
         &options.archive_path,
         extracted.path(),
         options.password.as_deref(),
+        &|sub| {
+            on_progress(OperationProgress {
+                operation: "restore".into(),
+                stage: "verify".into(),
+                message: sub.message,
+                current: sub.current,
+                total: sub.total,
+                percent: (sub.percent * 0.30).clamp(0.0, 30.0),
+                detail: sub.detail,
+                speed_bytes_per_sec: None,
+                eta_seconds: None,
+            });
+        },
     )?;
 
     let incoming_agy = extracted.path().join("payloads").join("antigravity");
@@ -204,7 +226,19 @@ pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Re
             retention_keep: None,
             note: Some("Auto safety snapshot before restore".into()),
         };
-        run_backup(paths, &snap_opts)?;
+        run_backup_with_progress(paths, &snap_opts, &|sub| {
+            on_progress(OperationProgress {
+                operation: "restore".into(),
+                stage: "safety".into(),
+                message: format!("[Bản dự phòng an toàn] {}", sub.message),
+                current: sub.current,
+                total: sub.total,
+                percent: (30.0 + sub.percent * 0.20).clamp(30.0, 50.0),
+                detail: sub.detail,
+                speed_bytes_per_sec: None,
+                eta_seconds: None,
+            });
+        })?;
         safety_snapshot_path = Some(snap_path.to_string_lossy().to_string());
     }
 
@@ -226,7 +260,7 @@ pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Re
 
     let (added_count, overwritten_count, skipped_count, fts_chunks_synced) = match options.mode {
         RestoreMode::Full => {
-            restore_full(paths, &incoming_agy, &effective_mappings)?;
+            restore_full(paths, &incoming_agy, &effective_mappings, on_progress)?;
             (
                 plan.will_add.len(),
                 plan.will_overwrite.len(),
@@ -240,6 +274,7 @@ pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Re
             &plan,
             &catalog.conversations.iter().map(|c| c.conversation_id.clone()).collect(),
             &effective_mappings,
+            on_progress,
         )?,
     };
 
@@ -251,6 +286,18 @@ pub fn execute_restore(paths: &AntigravityPaths, options: &RestoreOptions) -> Re
             ui_layout_restored = restore_ui_state(paths, &ui_src, &effective_mappings)?;
         }
     }
+
+    emit_step(
+        on_progress,
+        "restore",
+        "done",
+        100.0,
+        100.0,
+        1,
+        1,
+        "Hoàn tất khôi phục lịch sử chat Antigravity",
+        None,
+    );
 
     Ok(RestoreResult {
         mode: options.mode,
@@ -267,7 +314,20 @@ fn restore_full(
     paths: &AntigravityPaths,
     incoming_agy: &Path,
     mappings: &[PathMapping],
+    on_progress: ProgressCallback<'_>,
 ) -> Result<()> {
+    emit_step(
+        on_progress,
+        "restore",
+        "restore",
+        50.0,
+        65.0,
+        1,
+        3,
+        "Đang dọn dữ liệu cũ và sao chép conversations/brain/annotations...",
+        None,
+    );
+
     // Clear existing WAL/SHM remnants so clean backup DBs aren't poisoned by stale WAL files
     clear_wal_sidecars(&paths.data_dir);
     clear_wal_sidecars(&paths.conversations_dir());
@@ -326,6 +386,17 @@ fn restore_full(
 
         let in_sum = incoming_agy.join("conversation_summaries.db");
         if in_sum.is_file() {
+            emit_step(
+                on_progress,
+                "restore",
+                "merge",
+                65.0,
+                75.0,
+                1,
+                1,
+                "Đang ánh xạ đường dẫn trong conversation_summaries.db & FTS5...",
+                None,
+            );
             let _ = fs::remove_file(paths.summaries_db());
             merge_summaries_db(&paths.summaries_db(), &in_sum, &all_ids, &all_ids, mappings)?;
         }
@@ -336,10 +407,25 @@ fn restore_full(
             fs::write(paths.hub_proto(), rewritten)?;
         }
 
-        for cid in &all_ids {
+        let total_ids = all_ids.len().max(1) as u64;
+        for (idx, cid) in all_ids.iter().enumerate() {
             let db_p = paths.conversations_dir().join(format!("{}.db", cid));
             let _ = rewrite_conversation_db_paths(&db_p, mappings);
             rewrite_brain_text_paths(&paths.brain_dir().join(cid), mappings);
+            let done = (idx + 1) as u64;
+            if done == 1 || done == total_ids || done % 3 == 0 {
+                emit_step(
+                    on_progress,
+                    "restore",
+                    "restore",
+                    75.0,
+                    98.0,
+                    done,
+                    total_ids,
+                    format!("Đang cập nhật đường dẫn hội thoại ({}/{})", done, total_ids),
+                    Some(cid.clone()),
+                );
+            }
         }
     }
 
@@ -352,6 +438,7 @@ fn restore_merge(
     plan: &RestoreDryRunPlan,
     _all_in_archive: &HashSet<String>,
     mappings: &[PathMapping],
+    on_progress: ProgressCallback<'_>,
 ) -> Result<(usize, usize, usize, usize)> {
     let to_apply: HashSet<String> = plan
         .will_add
@@ -360,8 +447,9 @@ fn restore_merge(
         .cloned()
         .collect();
     let overwrite_set: HashSet<String> = plan.will_overwrite.iter().cloned().collect();
+    let total_apply = to_apply.len().max(1) as u64;
 
-    for cid in &to_apply {
+    for (idx, cid) in to_apply.iter().enumerate() {
         // Remove stale WAL/SHM for overwritten conversation DB
         for ext in ["db-wal", "db-shm"] {
             let sidecar = paths.conversations_dir().join(format!("{}.{}", cid, ext));
@@ -396,9 +484,35 @@ fn restore_merge(
                 rewrite_brain_text_paths(&dst_brain, mappings);
             }
         }
+
+        let done = (idx + 1) as u64;
+        if done == 1 || done == total_apply || done % 3 == 0 {
+            emit_step(
+                on_progress,
+                "restore",
+                "restore",
+                50.0,
+                90.0,
+                done,
+                total_apply,
+                format!("Đang khôi phục dữ liệu hội thoại ({}/{})", done, total_apply),
+                Some(cid.clone()),
+            );
+        }
     }
 
     // Merge conversation_summaries.db + conversations_fts
+    emit_step(
+        on_progress,
+        "restore",
+        "merge",
+        90.0,
+        96.0,
+        1,
+        2,
+        "Đang hợp nhất conversation_summaries.db & chỉ mục FTS5...",
+        None,
+    );
     let mut fts_synced = 0;
     let in_sum = incoming_agy.join("conversation_summaries.db");
     if in_sum.is_file() && !to_apply.is_empty() {
@@ -413,6 +527,17 @@ fn restore_merge(
     }
 
     // Merge agyhub_summaries_proto.pb
+    emit_step(
+        on_progress,
+        "restore",
+        "merge",
+        96.0,
+        99.0,
+        2,
+        2,
+        "Đang hợp nhất agyhub_summaries_proto.pb...",
+        None,
+    );
     let in_hub = incoming_agy.join("agyhub_summaries_proto.pb");
     if in_hub.is_file() && !to_apply.is_empty() {
         let existing_bytes = if paths.hub_proto().is_file() {

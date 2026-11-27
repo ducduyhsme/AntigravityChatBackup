@@ -1,9 +1,12 @@
 use crate::archive::{
-    sha256_file, write_archive, ArchiveCatalog, ArchiveManifest, BackupProfile,
+    sha256_file, write_archive_with_progress, ArchiveCatalog, ArchiveManifest, BackupProfile,
     ARCHIVE_FORMAT_VERSION,
 };
 use crate::error::{BackupError, Result};
 use crate::paths::AntigravityPaths;
+use crate::progress::{
+    compute_scaled_percent, emit_step, noop_progress, OperationProgress, ProgressCallback,
+};
 use crate::sqlite_ops::{backup_sqlite_file, list_conversations_from_db, ConversationSummary};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -37,12 +40,32 @@ pub struct BackupResult {
 }
 
 pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<BackupResult> {
+    run_backup_with_progress(paths, options, &noop_progress)
+}
+
+pub fn run_backup_with_progress(
+    paths: &AntigravityPaths,
+    options: &BackupOptions,
+    on_progress: ProgressCallback<'_>,
+) -> Result<BackupResult> {
     if !paths.data_dir.is_dir() {
         return Err(BackupError::InvalidInput(format!(
             "Antigravity App data directory not found: {}",
             paths.data_dir.display()
         )));
     }
+
+    emit_step(
+        on_progress,
+        "backup",
+        "prepare",
+        0.0,
+        4.0,
+        0,
+        1,
+        "Đang quét danh sách hội thoại Antigravity...",
+        None,
+    );
 
     let all_convs = list_conversations_from_db(
         &paths.summaries_db(),
@@ -59,6 +82,7 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
         .into_iter()
         .filter(|c| selected_set.contains(&c.conversation_id))
         .collect();
+    let total_convs = selected_convs.len().max(1) as u64;
 
     let staging = tempfile::tempdir()?;
     let staging_root = staging.path();
@@ -68,6 +92,17 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
 
     // 1. Safe SQLite WAL Online Backup of conversation_summaries.db
     if paths.summaries_db().is_file() {
+        emit_step(
+            on_progress,
+            "backup",
+            "sqlite",
+            4.0,
+            6.0,
+            0,
+            1,
+            "Đang snapshot chỉ mục conversation_summaries.db (SQLite WAL)...",
+            None,
+        );
         backup_sqlite_file(
             &paths.summaries_db(),
             &payload_agy.join("conversation_summaries.db"),
@@ -77,10 +112,30 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
     // 2. Safe SQLite WAL Online Backup of each selected conversation DB
     let conv_out_dir = payload_agy.join("conversations");
     fs::create_dir_all(&conv_out_dir)?;
-    for cid in &selected_set {
+    for (idx, conv) in selected_convs.iter().enumerate() {
+        let cid = &conv.conversation_id;
         let src_db = paths.conversations_dir().join(format!("{}.db", cid));
         if src_db.is_file() {
             backup_sqlite_file(&src_db, &conv_out_dir.join(format!("{}.db", cid)))?;
+        }
+        let done = (idx + 1) as u64;
+        if done == 1 || done == total_convs || done % 3 == 0 {
+            let title = if conv.title.is_empty() {
+                cid.as_str()
+            } else {
+                conv.title.as_str()
+            };
+            emit_step(
+                on_progress,
+                "backup",
+                "sqlite",
+                6.0,
+                35.0,
+                done,
+                total_convs,
+                format!("Đang snapshot SQLite WAL ({}/{})", done, total_convs),
+                Some(title.to_string()),
+            );
         }
     }
 
@@ -91,26 +146,53 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
         copy_if_exists(&paths.installation_id_file(), &payload_agy.join("installation_id"))?;
     }
 
-    // 4. Annotations (.pbtxt)
+    // 4. Annotations & Brain directories (scoped by profile)
     let ann_out = payload_agy.join("annotations");
-    for cid in &selected_set {
+    let brain_out = payload_agy.join("brain");
+    for (idx, conv) in selected_convs.iter().enumerate() {
+        let cid = &conv.conversation_id;
         let src_ann = paths.annotations_dir().join(format!("{}.pbtxt", cid));
         if src_ann.is_file() {
             copy_if_exists(&src_ann, &ann_out.join(format!("{}.pbtxt", cid)))?;
         }
-    }
-
-    // 5. Brain directories (scoped by profile)
-    let brain_out = payload_agy.join("brain");
-    for cid in &selected_set {
         let src_brain = paths.brain_dir().join(cid);
         if src_brain.is_dir() {
             copy_brain_dir(&src_brain, &brain_out.join(cid), options.profile)?;
+        }
+        let done = (idx + 1) as u64;
+        if done == 1 || done == total_convs || done % 3 == 0 {
+            let title = if conv.title.is_empty() {
+                cid.as_str()
+            } else {
+                conv.title.as_str()
+            };
+            emit_step(
+                on_progress,
+                "backup",
+                "files",
+                35.0,
+                56.0,
+                done,
+                total_convs,
+                format!("Đang sao chép brain artifacts ({}/{})", done, total_convs),
+                Some(title.to_string()),
+            );
         }
     }
 
     // 6. Full profile optional dirs (sidecar_data, scratch)
     if options.profile == BackupProfile::Full {
+        emit_step(
+            on_progress,
+            "backup",
+            "files",
+            56.0,
+            58.0,
+            1,
+            1,
+            "Đang gom sidecar_data và scratch...",
+            None,
+        );
         if paths.sidecar_dir().is_dir() {
             copy_tree_filtered(&paths.sidecar_dir(), &payload_agy.join("sidecar_data"))?;
         }
@@ -140,22 +222,41 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
 
     // 8. Build manifest (SHA-256 for every file in payloads/) + catalog
     let payloads_root = staging_root.join("payloads");
-    let mut file_hashes = BTreeMap::new();
-    let mut total_uncompressed_bytes = 0u64;
-
-    for entry in walkdir::WalkDir::new(&payloads_root)
+    let payload_files: Vec<PathBuf> = walkdir::WalkDir::new(&payloads_root)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_file())
-    {
-        let p = entry.path();
+        .map(|e| e.into_path())
+        .collect();
+    let total_payload_files = payload_files.len().max(1) as u64;
+    let hash_step = (total_payload_files / 25).max(1);
+
+    let mut file_hashes = BTreeMap::new();
+    let mut total_uncompressed_bytes = 0u64;
+
+    for (idx, p) in payload_files.iter().enumerate() {
         let rel = p
             .strip_prefix(&payloads_root)
             .map_err(|e| BackupError::Path(e.to_string()))?
             .to_string_lossy()
             .replace('\\', "/");
-        total_uncompressed_bytes += entry.metadata()?.len();
-        file_hashes.insert(rel, sha256_file(p)?);
+        total_uncompressed_bytes += fs::metadata(p)?.len();
+        file_hashes.insert(rel.clone(), sha256_file(p)?);
+
+        let done = (idx + 1) as u64;
+        if done == 1 || done == total_payload_files || done % hash_step == 0 {
+            emit_step(
+                on_progress,
+                "backup",
+                "hash",
+                58.0,
+                68.0,
+                done,
+                total_payload_files,
+                format!("Đang tính checksum SHA-256 ({}/{})", done, total_payload_files),
+                Some(rel),
+            );
+        }
     }
 
     let hostname = std::env::var("COMPUTERNAME")
@@ -196,8 +297,24 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
         serde_json::to_vec_pretty(&catalog)?,
     )?;
 
-    let archive_size_bytes =
-        write_archive(staging_root, &options.output_path, options.password.as_deref())?;
+    let archive_size_bytes = write_archive_with_progress(
+        staging_root,
+        &options.output_path,
+        options.password.as_deref(),
+        &|sub| {
+            on_progress(OperationProgress {
+                operation: "backup".into(),
+                stage: sub.stage,
+                message: sub.message,
+                current: sub.current,
+                total: sub.total,
+                percent: compute_scaled_percent(68.0, 99.0, sub.percent as u64, 100),
+                detail: sub.detail,
+                speed_bytes_per_sec: None,
+                eta_seconds: None,
+            });
+        },
+    )?;
 
     let pruned_archives = if let Some(keep) = options.retention_keep {
         if keep > 0 {
@@ -212,6 +329,18 @@ pub fn run_backup(paths: &AntigravityPaths, options: &BackupOptions) -> Result<B
     } else {
         Vec::new()
     };
+
+    emit_step(
+        on_progress,
+        "backup",
+        "done",
+        100.0,
+        100.0,
+        1,
+        1,
+        "Hoàn tất tạo bản sao lưu .agybak",
+        None,
+    );
 
     Ok(BackupResult {
         archive_path: options.output_path.to_string_lossy().to_string(),

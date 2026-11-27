@@ -1,7 +1,10 @@
 use crate::archive::inspect_archive;
-use crate::backup::{run_backup, BackupOptions, BackupResult};
+use crate::backup::{run_backup_with_progress, BackupOptions, BackupResult};
 use crate::error::{BackupError, Result};
 use crate::paths::AntigravityPaths;
+use crate::progress::{
+    compute_scaled_percent, noop_progress, OperationProgress, ProgressCallback,
+};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::Utc;
@@ -26,7 +29,7 @@ const DRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
 const DRIVE_UPLOAD_URL: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const DRIVE_FOLDER_NAME: &str = "Antigravity Backups";
 const OAUTH_SCOPES: &str = "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email";
-const CHUNK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB resumable upload chunks
+const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 MiB resumable upload chunks (smooth progress, multiple of 256 KiB)
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -477,12 +480,32 @@ pub fn upload_archive_to_drive(
     archive_path: &Path,
     password: Option<&str>,
 ) -> Result<CloudArchiveEntry> {
+    upload_archive_to_drive_with_progress(archive_path, password, &noop_progress)
+}
+
+pub fn upload_archive_to_drive_with_progress(
+    archive_path: &Path,
+    password: Option<&str>,
+    on_progress: ProgressCallback<'_>,
+) -> Result<CloudArchiveEntry> {
     if !archive_path.is_file() {
         return Err(BackupError::InvalidInput(format!(
             "Archive not found: {}",
             archive_path.display()
         )));
     }
+
+    on_progress(OperationProgress {
+        operation: "cloud_upload".into(),
+        stage: "upload".into(),
+        message: "Đang kết nối phiên Google Drive...".into(),
+        current: 0,
+        total: 1,
+        percent: 0.0,
+        detail: None,
+        speed_bytes_per_sec: None,
+        eta_seconds: None,
+    });
 
     let (http, mut store, access_token) = get_valid_session()?;
     let folder_id = ensure_drive_folder(&http, &access_token, store.drive_folder_id.as_deref())?;
@@ -552,11 +575,24 @@ pub fn upload_archive_to_drive(
         .ok_or_else(|| BackupError::Cloud("Missing resumable upload Location header".into()))?
         .to_string();
 
-    // 2. Stream file in 8 MiB chunks
+    // 2. Stream file in 4 MiB chunks with live speed & ETA reporting
     let mut file = File::open(archive_path)?;
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut offset: u64 = 0;
     let mut final_file: Option<DriveFileJson> = None;
+    let upload_started = Instant::now();
+
+    on_progress(OperationProgress {
+        operation: "cloud_upload".into(),
+        stage: "upload".into(),
+        message: format!("Đang tải lên Google Drive: {}", file_name),
+        current: 0,
+        total: total_size,
+        percent: 0.0,
+        detail: Some(format!("0.0 / {:.1} MB", total_size as f64 / 1_048_576.0)),
+        speed_bytes_per_sec: None,
+        eta_seconds: None,
+    });
 
     while offset < total_size || total_size == 0 {
         let n = if total_size == 0 {
@@ -583,7 +619,32 @@ pub fn upload_archive_to_drive(
             .map_err(|e| BackupError::Cloud(format!("Chunk upload failed at {}: {}", offset, e)))?;
 
         let status = chunk_resp.status().as_u16();
+        let sent_now = offset + (n as u64);
+        let elapsed_secs = upload_started.elapsed().as_secs_f64().max(0.05);
+        let speed_bps = (sent_now as f64 / elapsed_secs) as u64;
+        let eta = if speed_bps > 0 && total_size > sent_now {
+            Some((total_size - sent_now) / speed_bps)
+        } else {
+            Some(0)
+        };
+
         if status == 200 || status == 201 {
+            on_progress(OperationProgress {
+                operation: "cloud_upload".into(),
+                stage: "done".into(),
+                message: format!("Đã tải lên Google Drive: {}", file_name),
+                current: total_size,
+                total: total_size,
+                percent: 100.0,
+                detail: Some(format!(
+                    "{:.1} / {:.1} MB · {:.1} MB/s",
+                    total_size as f64 / 1_048_576.0,
+                    total_size as f64 / 1_048_576.0,
+                    speed_bps as f64 / 1_048_576.0
+                )),
+                speed_bytes_per_sec: Some(speed_bps),
+                eta_seconds: Some(0),
+            });
             final_file = Some(
                 chunk_resp
                     .json()
@@ -591,7 +652,23 @@ pub fn upload_archive_to_drive(
             );
             break;
         } else if status == 308 {
-            offset += n as u64;
+            offset = sent_now;
+            on_progress(OperationProgress {
+                operation: "cloud_upload".into(),
+                stage: "upload".into(),
+                message: format!("Đang upload lên Google Drive: {}", file_name),
+                current: offset,
+                total: total_size,
+                percent: compute_scaled_percent(0.0, 100.0, offset, total_size),
+                detail: Some(format!(
+                    "{:.1} / {:.1} MB · {:.1} MB/s",
+                    offset as f64 / 1_048_576.0,
+                    total_size as f64 / 1_048_576.0,
+                    speed_bps as f64 / 1_048_576.0
+                )),
+                speed_bytes_per_sec: Some(speed_bps),
+                eta_seconds: eta,
+            });
         } else {
             let err_txt = chunk_resp.text().unwrap_or_default();
             return Err(BackupError::Cloud(format!(
@@ -655,10 +732,25 @@ pub fn list_drive_archives() -> Result<Vec<CloudArchiveEntry>> {
 }
 
 pub fn download_drive_archive(file_id: &str, dest_path: &Path) -> Result<PathBuf> {
+    download_drive_archive_with_progress(file_id, dest_path, &noop_progress)
+}
+
+pub fn download_drive_archive_with_progress(
+    file_id: &str,
+    dest_path: &Path,
+    on_progress: ProgressCallback<'_>,
+) -> Result<PathBuf> {
     let (http, _store, access_token) = get_valid_session()?;
     if let Some(parent) = dest_path.parent() {
         fs::create_dir_all(parent)?;
     }
+
+    let file_name = dest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.agybak")
+        .to_string();
+
     let url = format!("{}/{}?alt=media", DRIVE_FILES_URL, file_id);
     let mut resp = http
         .get(&url)
@@ -674,16 +766,98 @@ pub fn download_drive_archive(file_id: &str, dest_path: &Path) -> Result<PathBuf
         )));
     }
 
+    let total_size = resp.content_length().unwrap_or(0);
     let tmp_path = dest_path.with_extension("agybak.part");
+    let dl_started = Instant::now();
+    let mut last_emit = Instant::now();
+    let mut downloaded: u64 = 0;
+
+    on_progress(OperationProgress {
+        operation: "cloud_download".into(),
+        stage: "download".into(),
+        message: format!("Đang tải từ Google Drive: {}", file_name),
+        current: 0,
+        total: total_size,
+        percent: 0.0,
+        detail: None,
+        speed_bytes_per_sec: None,
+        eta_seconds: None,
+    });
+
     {
         let mut out = File::create(&tmp_path)?;
-        std::io::copy(&mut resp, &mut out)?;
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            let n = resp
+                .read(&mut buf)
+                .map_err(|e| BackupError::Cloud(format!("Stream read error: {}", e)))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n])?;
+            downloaded += n as u64;
+
+            if last_emit.elapsed() >= Duration::from_millis(200) {
+                let elapsed = dl_started.elapsed().as_secs_f64().max(0.05);
+                let speed_bps = (downloaded as f64 / elapsed) as u64;
+                let eta = if speed_bps > 0 && total_size > downloaded {
+                    Some((total_size - downloaded) / speed_bps)
+                } else {
+                    None
+                };
+                let pct = if total_size > 0 {
+                    compute_scaled_percent(0.0, 100.0, downloaded, total_size)
+                } else {
+                    0.0
+                };
+                let detail = if total_size > 0 {
+                    format!(
+                        "{:.1} / {:.1} MB · {:.1} MB/s",
+                        downloaded as f64 / 1_048_576.0,
+                        total_size as f64 / 1_048_576.0,
+                        speed_bps as f64 / 1_048_576.0
+                    )
+                } else {
+                    format!(
+                        "{:.1} MB · {:.1} MB/s",
+                        downloaded as f64 / 1_048_576.0,
+                        speed_bps as f64 / 1_048_576.0
+                    )
+                };
+                on_progress(OperationProgress {
+                    operation: "cloud_download".into(),
+                    stage: "download".into(),
+                    message: format!("Đang tải từ Google Drive: {}", file_name),
+                    current: downloaded,
+                    total: total_size,
+                    percent: pct,
+                    detail: Some(detail),
+                    speed_bytes_per_sec: Some(speed_bps),
+                    eta_seconds: eta,
+                });
+                last_emit = Instant::now();
+            }
+        }
         out.flush()?;
     }
+
     if dest_path.exists() {
         let _ = fs::remove_file(dest_path);
     }
     fs::rename(&tmp_path, dest_path)?;
+
+    on_progress(OperationProgress {
+        operation: "cloud_download".into(),
+        stage: "done".into(),
+        message: format!("Đã tải xong: {}", file_name),
+        current: downloaded,
+        total: downloaded,
+        percent: 100.0,
+        detail: Some(format!("{:.1} MB", downloaded as f64 / 1_048_576.0)),
+        speed_bytes_per_sec: None,
+        eta_seconds: Some(0),
+    });
+
     Ok(dest_path.to_path_buf())
 }
 
@@ -708,12 +882,50 @@ pub fn backup_and_upload(
     options: &BackupOptions,
     keep_local_copy: bool,
 ) -> Result<BackupAndUploadResult> {
+    backup_and_upload_with_progress(paths, options, keep_local_copy, &noop_progress)
+}
+
+pub fn backup_and_upload_with_progress(
+    paths: &AntigravityPaths,
+    options: &BackupOptions,
+    keep_local_copy: bool,
+    on_progress: ProgressCallback<'_>,
+) -> Result<BackupAndUploadResult> {
     // Ensure Google session is valid BEFORE spending time creating a multi-GB snapshot
     let _ = get_valid_session()?;
 
-    let backup = run_backup(paths, options)?;
+    let backup = run_backup_with_progress(paths, options, &|sub| {
+        on_progress(OperationProgress {
+            operation: "cloud_upload".into(),
+            stage: sub.stage,
+            message: format!("[Bước 1/2 · Tạo Backup] {}", sub.message),
+            current: sub.current,
+            total: sub.total,
+            percent: (sub.percent * 0.5).clamp(0.0, 50.0),
+            detail: sub.detail,
+            speed_bytes_per_sec: None,
+            eta_seconds: None,
+        });
+    })?;
+
     let arch_path = PathBuf::from(&backup.archive_path);
-    let cloud_file = upload_archive_to_drive(&arch_path, options.password.as_deref())?;
+    let cloud_file = upload_archive_to_drive_with_progress(
+        &arch_path,
+        options.password.as_deref(),
+        &|sub| {
+            on_progress(OperationProgress {
+                operation: "cloud_upload".into(),
+                stage: sub.stage,
+                message: format!("[Bước 2/2 · Google Drive] {}", sub.message),
+                current: sub.current,
+                total: sub.total,
+                percent: (50.0 + sub.percent * 0.5).clamp(50.0, 100.0),
+                detail: sub.detail,
+                speed_bytes_per_sec: sub.speed_bytes_per_sec,
+                eta_seconds: sub.eta_seconds,
+            });
+        },
+    )?;
 
     if !keep_local_copy {
         let _ = fs::remove_file(&arch_path);

@@ -1,4 +1,5 @@
 use crate::error::{BackupError, Result};
+use crate::progress::{emit_step, noop_progress, ProgressCallback};
 use crate::sqlite_ops::ConversationSummary;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -85,6 +86,15 @@ pub fn write_archive(
     output_path: &Path,
     password: Option<&str>,
 ) -> Result<u64> {
+    write_archive_with_progress(staging_dir, output_path, password, &noop_progress)
+}
+
+pub fn write_archive_with_progress(
+    staging_dir: &Path,
+    output_path: &Path,
+    password: Option<&str>,
+    on_progress: ProgressCallback<'_>,
+) -> Result<u64> {
     if let Some(parent) = output_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -113,12 +123,29 @@ pub fn write_archive(
                 .collect();
             files.sort();
 
-            for file_path in files {
+            let total_files = files.len() as u64;
+            let step_interval = (total_files / 40).max(1);
+            for (idx, file_path) in files.iter().enumerate() {
                 let rel = file_path
                     .strip_prefix(staging_dir)
                     .map_err(|e| BackupError::Path(e.to_string()))?;
                 let tar_name = rel.to_string_lossy().replace('\\', "/");
-                tar_builder.append_path_with_name(&file_path, tar_name)?;
+                tar_builder.append_path_with_name(file_path, &tar_name)?;
+
+                let done = (idx + 1) as u64;
+                if done == 1 || done == total_files || done % step_interval == 0 {
+                    emit_step(
+                        on_progress,
+                        "backup",
+                        "pack",
+                        0.0,
+                        90.0,
+                        done,
+                        total_files,
+                        format!("Đang nén .agybak ({}/{} file)", done, total_files),
+                        Some(tar_name),
+                    );
+                }
             }
         }
 
@@ -128,11 +155,33 @@ pub fn write_archive(
 
     let tmp_out_path = output_path.with_extension("agybak.tmp");
     if let Some(pw) = password.filter(|s| !s.is_empty()) {
+        emit_step(
+            on_progress,
+            "backup",
+            "encrypt",
+            90.0,
+            98.0,
+            1,
+            2,
+            "Đang mã hóa gói backup (AES-256-GCM + Argon2id)...",
+            None,
+        );
         let compressed_bytes = fs::read(tmp_tar_zst.path())?;
         let encrypted_blob = encrypt_bytes(&compressed_bytes, pw)?;
         fs::write(&tmp_out_path, encrypted_blob)?;
         fs::rename(&tmp_out_path, output_path)?;
     } else {
+        emit_step(
+            on_progress,
+            "backup",
+            "pack",
+            90.0,
+            98.0,
+            1,
+            1,
+            "Đang hoàn tất ghi file .agybak...",
+            None,
+        );
         fs::copy(tmp_tar_zst.path(), &tmp_out_path)?;
         fs::rename(&tmp_out_path, output_path)?;
     }
@@ -195,15 +244,35 @@ pub fn extract_and_verify_archive(
     dest_dir: &Path,
     password: Option<&str>,
 ) -> Result<(ArchiveManifest, ArchiveCatalog)> {
+    extract_and_verify_archive_with_progress(archive_path, dest_dir, password, &noop_progress)
+}
+
+pub fn extract_and_verify_archive_with_progress(
+    archive_path: &Path,
+    dest_dir: &Path,
+    password: Option<&str>,
+    on_progress: ProgressCallback<'_>,
+) -> Result<(ArchiveManifest, ArchiveCatalog)> {
+    emit_step(
+        on_progress,
+        "restore",
+        "verify",
+        0.0,
+        15.0,
+        0,
+        1,
+        "Đang mở và giải nén file .agybak...",
+        None,
+    );
     let decoded_tmp = open_tar_zst_stream(archive_path, password)?;
     let file = File::open(decoded_tmp.path())?;
     let decoder = zstd::Decoder::new(BufReader::new(file))?;
     let mut archive = tar::Archive::new(decoder);
 
+    let mut extracted_count: u64 = 0;
     for entry in archive.entries()? {
         let mut entry = entry?;
         let rel = entry.path()?.to_path_buf();
-        // Prevent path traversal
         if rel.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir)) {
             return Err(BackupError::Integrity("Unsafe archive entry path".into()));
         }
@@ -216,6 +285,20 @@ pub fn extract_and_verify_archive(
             }
             let mut out = File::create(&target)?;
             std::io::copy(&mut entry, &mut out)?;
+            extracted_count += 1;
+            if extracted_count == 1 || extracted_count % 40 == 0 {
+                emit_step(
+                    on_progress,
+                    "restore",
+                    "verify",
+                    15.0,
+                    55.0,
+                    (extracted_count % 100).max(1),
+                    100,
+                    format!("Đang giải nén ({} file)...", extracted_count),
+                    Some(rel.to_string_lossy().to_string()),
+                );
+            }
         }
     }
 
@@ -225,7 +308,9 @@ pub fn extract_and_verify_archive(
     let catalog: ArchiveCatalog = serde_json::from_str(&catalog_raw)?;
 
     // Verify SHA-256 of every tracked payload file
-    for (rel_payload, expected_hash) in &manifest.file_hashes {
+    let total_hashes = manifest.file_hashes.len() as u64;
+    let step_interval = (total_hashes / 30).max(1);
+    for (idx, (rel_payload, expected_hash)) in manifest.file_hashes.iter().enumerate() {
         let p = dest_dir.join("payloads").join(rel_payload);
         if !p.is_file() {
             return Err(BackupError::Integrity(format!(
@@ -239,6 +324,20 @@ pub fn extract_and_verify_archive(
                 "SHA-256 mismatch on {}: expected {}, got {}",
                 rel_payload, expected_hash, actual
             )));
+        }
+        let done = (idx + 1) as u64;
+        if done == 1 || done == total_hashes || done % step_interval == 0 {
+            emit_step(
+                on_progress,
+                "restore",
+                "verify",
+                55.0,
+                100.0,
+                done,
+                total_hashes,
+                format!("Đang kiểm tra toàn vẹn SHA-256 ({}/{})", done, total_hashes),
+                Some(rel_payload.clone()),
+            );
         }
     }
 

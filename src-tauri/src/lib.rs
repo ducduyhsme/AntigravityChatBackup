@@ -1,21 +1,24 @@
 use agybak_core::archive::{
     extract_conversation_for_preview, inspect_archive, ArchiveInspectResult,
 };
-use agybak_core::backup::{run_backup, BackupOptions, BackupResult};
+use agybak_core::backup::{run_backup_with_progress, BackupOptions, BackupResult};
 use agybak_core::cloud::{
-    backup_and_upload, delete_drive_archive, download_drive_archive, get_cloud_status,
-    import_google_client_secret_json, list_drive_archives, login_google_drive,
-    logout_google_drive, save_oauth_client_credentials, upload_archive_to_drive,
+    backup_and_upload_with_progress, delete_drive_archive, download_drive_archive_with_progress,
+    get_cloud_status, import_google_client_secret_json, list_drive_archives, login_google_drive,
+    logout_google_drive, save_oauth_client_credentials, upload_archive_to_drive_with_progress,
     BackupAndUploadResult, CloudArchiveEntry, CloudStatus,
 };
 use agybak_core::export::{export_conversation, ExportFormat};
 use agybak_core::paths::AntigravityPaths;
 use agybak_core::preview::{load_conversation_preview, ConversationPreview};
-use agybak_core::restore::{execute_restore, plan_restore, RestoreDryRunPlan, RestoreOptions, RestoreResult};
+use agybak_core::restore::{
+    execute_restore_with_progress, plan_restore, RestoreDryRunPlan, RestoreOptions, RestoreResult,
+};
 use agybak_core::{scan_system, SystemOverview};
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
+use tauri::Emitter;
 
 fn resolve_paths(
     custom_data_dir: Option<String>,
@@ -93,13 +96,17 @@ async fn cmd_preview_archive_conversation(
 
 #[tauri::command]
 async fn cmd_create_backup(
+    app: tauri::AppHandle,
     custom_data_dir: Option<String>,
     custom_backup_dir: Option<String>,
     options: BackupOptions,
 ) -> Result<BackupResult, String> {
     tokio::task::spawn_blocking(move || {
         let paths = resolve_paths(custom_data_dir, custom_backup_dir)?;
-        run_backup(&paths, &options).map_err(|e| e.to_string())
+        run_backup_with_progress(&paths, &options, &|p| {
+            let _ = app.emit("agybak://progress", &p);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -121,13 +128,17 @@ async fn cmd_plan_restore(
 
 #[tauri::command]
 async fn cmd_execute_restore(
+    app: tauri::AppHandle,
     custom_data_dir: Option<String>,
     custom_backup_dir: Option<String>,
     options: RestoreOptions,
 ) -> Result<RestoreResult, String> {
     tokio::task::spawn_blocking(move || {
         let paths = resolve_paths(custom_data_dir, custom_backup_dir)?;
-        execute_restore(&paths, &options).map_err(|e| e.to_string())
+        execute_restore_with_progress(&paths, &options, &|p| {
+            let _ = app.emit("agybak://progress", &p);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -256,12 +267,15 @@ async fn cmd_cloud_list_archives() -> Result<Vec<CloudArchiveEntry>, String> {
 
 #[tauri::command]
 async fn cmd_cloud_upload_existing(
+    app: tauri::AppHandle,
     archive_path: String,
     password: Option<String>,
 ) -> Result<CloudArchiveEntry, String> {
     tokio::task::spawn_blocking(move || {
-        upload_archive_to_drive(&PathBuf::from(archive_path), password.as_deref())
-            .map_err(|e| e.to_string())
+        upload_archive_to_drive_with_progress(&PathBuf::from(archive_path), password.as_deref(), &|p| {
+            let _ = app.emit("agybak://progress", &p);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -269,6 +283,7 @@ async fn cmd_cloud_upload_existing(
 
 #[tauri::command]
 async fn cmd_cloud_backup_and_upload(
+    app: tauri::AppHandle,
     custom_data_dir: Option<String>,
     custom_backup_dir: Option<String>,
     options: BackupOptions,
@@ -276,7 +291,10 @@ async fn cmd_cloud_backup_and_upload(
 ) -> Result<BackupAndUploadResult, String> {
     tokio::task::spawn_blocking(move || {
         let paths = resolve_paths(custom_data_dir, custom_backup_dir)?;
-        backup_and_upload(&paths, &options, keep_local_copy).map_err(|e| e.to_string())
+        backup_and_upload_with_progress(&paths, &options, keep_local_copy, &|p| {
+            let _ = app.emit("agybak://progress", &p);
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -284,6 +302,7 @@ async fn cmd_cloud_backup_and_upload(
 
 #[tauri::command]
 async fn cmd_cloud_download_archive(
+    app: tauri::AppHandle,
     file_id: String,
     file_name: String,
     custom_backup_dir: Option<String>,
@@ -296,7 +315,10 @@ async fn cmd_cloud_download_archive(
             .unwrap_or("cloud-backup.agybak")
             .to_string();
         let dest = paths.default_backup_dir.join(safe_name);
-        let saved = download_drive_archive(&file_id, &dest).map_err(|e| e.to_string())?;
+        let saved = download_drive_archive_with_progress(&file_id, &dest, &|p| {
+            let _ = app.emit("agybak://progress", &p);
+        })
+        .map_err(|e| e.to_string())?;
         Ok(saved.to_string_lossy().to_string())
     })
     .await

@@ -6,6 +6,7 @@ pub mod export;
 pub mod paths;
 pub mod preview;
 pub mod process;
+pub mod progress;
 pub mod proto;
 pub mod restore;
 pub mod sqlite_ops;

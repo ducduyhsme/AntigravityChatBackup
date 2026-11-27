@@ -208,3 +208,15 @@ export interface BackupAndUploadResult {
   cloudFile: CloudArchiveEntry;
   keptLocalCopy: boolean;
 }
+
+export interface OperationProgress {
+  operation: string;
+  stage: string;
+  message: string;
+  current: number;
+  total: number;
+  percent: number;
+  detail: string | null;
+  speedBytesPerSec: number | null;
+  etaSeconds: number | null;
+}

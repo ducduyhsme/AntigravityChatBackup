@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { CheckCircle2, X, XCircle } from "lucide-react";
 import { api } from "./api";
 import { BackupModal } from "./components/BackupModal";
 import { ChatPreviewModal } from "./components/ChatPreviewModal";
 import { ConversationsView } from "./components/ConversationsView";
 import { DashboardView } from "./components/DashboardView";
+import { ProgressPanel } from "./components/ProgressPanel";
 import { RestoreView } from "./components/RestoreView";
 import { SettingsView } from "./components/SettingsView";
 import { type NavTab, Sidebar } from "./components/Sidebar";
@@ -17,6 +19,7 @@ import type {
   CloudStatus,
   ConversationSummary,
   LocalArchiveEntry,
+  OperationProgress,
   RestoreResult,
   SystemOverview,
 } from "./types";
@@ -65,6 +68,8 @@ export function App() {
   } | null>(null);
   const [restoreInitialArchive, setRestoreInitialArchive] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [activeProgress, setActiveProgress] = useState<OperationProgress | null>(null);
+  const [floatingBusy, setFloatingBusy] = useState<"upload" | "download" | null>(null);
 
   const notify = useCallback((kind: "success" | "error", message: string) => {
     const id = Date.now() + Math.random();
@@ -111,6 +116,26 @@ export function App() {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    let cancelled = false;
+    let unlistenFn: (() => void) | undefined;
+    void listen<OperationProgress>("agybak://progress", (event) => {
+      if (!cancelled) {
+        setActiveProgress(event.payload);
+      }
+    }).then((unlisten) => {
+      if (cancelled) {
+        unlisten();
+      } else {
+        unlistenFn = unlisten;
+      }
+    });
+    return () => {
+      cancelled = true;
+      unlistenFn?.();
+    };
+  }, []);
+
   const handleCloudStatusChange = (next: CloudStatus) => {
     setCloudStatus(next);
     if (next.connected) {
@@ -139,18 +164,25 @@ export function App() {
   };
 
   const handleUploadLocalArchive = async (arch: LocalArchiveEntry) => {
-    notify("success", `Đang upload ${arch.fileName} lên Google Drive...`);
+    if (floatingBusy) return;
+    setActiveProgress(null);
+    setFloatingBusy("upload");
     try {
       const uploaded = await api.cloudUploadExisting(arch.path, null);
       notify("success", `Đã upload xong ${uploaded.name} lên Google Drive.`);
       void refreshCloudArchives();
     } catch (err) {
       notify("error", `Lỗi upload: ${String(err)}`);
+    } finally {
+      setFloatingBusy(null);
+      setActiveProgress(null);
     }
   };
 
   const handleDownloadAndRestoreCloud = async (entry: CloudArchiveEntry) => {
-    notify("success", `Đang tải ${entry.name} từ Google Drive...`);
+    if (floatingBusy) return;
+    setActiveProgress(null);
+    setFloatingBusy("download");
     try {
       const savedPath = await api.cloudDownloadArchive(
         entry.fileId,
@@ -162,6 +194,9 @@ export function App() {
       void refresh();
     } catch (err) {
       notify("error", `Lỗi tải từ Drive: ${String(err)}`);
+    } finally {
+      setFloatingBusy(null);
+      setActiveProgress(null);
     }
   };
 
@@ -257,6 +292,8 @@ export function App() {
             running={overview.running}
             customDataDir={settings.customDataDir}
             customBackupDir={settings.customBackupDir}
+            activeProgress={activeProgress}
+            onResetProgress={() => setActiveProgress(null)}
             onPreviewArchiveConv={(archivePath, archivePassword, conv) =>
               setPreviewTarget({ conv, archivePath, archivePassword })
             }
@@ -286,6 +323,8 @@ export function App() {
           cloudStatus={cloudStatus}
           customDataDir={settings.customDataDir}
           customBackupDir={settings.customBackupDir}
+          activeProgress={activeProgress}
+          onResetProgress={() => setActiveProgress(null)}
           onCloudStatusChange={handleCloudStatusChange}
           onClose={() => setBackupModalState(null)}
           onSuccessLocal={handleBackupLocalSuccess}
@@ -305,8 +344,21 @@ export function App() {
         />
       )}
 
-      {/* Toast stack */}
-      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex max-w-sm flex-col gap-2">
+      {/* Toast stack & floating Cloud transfer progress */}
+      <div className="pointer-events-none fixed right-5 bottom-5 z-50 flex w-full max-w-sm flex-col gap-2">
+        {floatingBusy && !backupModalState && (
+          <div className="pointer-events-auto shadow-2xl">
+            <ProgressPanel
+              progress={activeProgress}
+              fallbackLabel={
+                floatingBusy === "upload"
+                  ? "Đang tải bản backup lên Google Drive..."
+                  : "Đang tải bản backup từ Google Drive..."
+              }
+              accent="sky"
+            />
+          </div>
+        )}
         {toasts.map((t) => (
           <div
             key={t.id}

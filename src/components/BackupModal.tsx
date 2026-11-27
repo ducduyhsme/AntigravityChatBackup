@@ -19,7 +19,9 @@ import type {
   BackupProfile,
   BackupResult,
   CloudStatus,
+  OperationProgress,
 } from "../types";
+import { ProgressPanel } from "./ProgressPanel";
 import { defaultArchiveFilename, joinArchivePath } from "../utils";
 
 interface BackupModalProps {
@@ -32,6 +34,8 @@ interface BackupModalProps {
   cloudStatus: CloudStatus | null;
   customDataDir?: string;
   customBackupDir?: string;
+  activeProgress: OperationProgress | null;
+  onResetProgress: () => void;
   onCloudStatusChange: (next: CloudStatus) => void;
   onClose: () => void;
   onSuccessLocal: (res: BackupResult) => void;
@@ -49,6 +53,8 @@ export function BackupModal({
   cloudStatus,
   customDataDir,
   customBackupDir,
+  activeProgress,
+  onResetProgress,
   onCloudStatusChange,
   onClose,
   onSuccessLocal,
@@ -137,6 +143,7 @@ export function BackupModal({
       return;
     }
 
+    onResetProgress();
     setRunning(true);
     try {
       const opts = {
@@ -164,6 +171,7 @@ export function BackupModal({
       onError(String(err));
     } finally {
       setRunning(false);
+      onResetProgress();
     }
   };
 
@@ -488,6 +496,18 @@ export function BackupModal({
             </div>
           </div>
 
+          {running && (
+            <ProgressPanel
+              progress={activeProgress}
+              fallbackLabel={
+                destination === "cloud"
+                  ? "Đang chuẩn bị tạo backup & tải lên Google Drive..."
+                  : "Đang chuẩn bị tạo bản backup..."
+              }
+              accent={destination === "cloud" ? "sky" : "indigo"}
+            />
+          )}
+
           <div className="flex items-center justify-between border-t border-white/[0.08] pt-4">
             <span className="flex items-center gap-1.5 text-[12px] text-emerald-300">
               <ShieldCheck size={14} />
@@ -512,11 +532,11 @@ export function BackupModal({
                 }`}
               >
                 {destination === "cloud" && <UploadCloud size={15} strokeWidth={2.1} />}
-                <span>
+                <span className="tabular-nums">
                   {running
                     ? destination === "cloud"
-                      ? "Đang Backup & Upload..."
-                      : "Đang sao lưu..."
+                      ? `Đang Backup & Upload (${Math.round(activeProgress?.percent ?? 0)}%)`
+                      : `Đang sao lưu (${Math.round(activeProgress?.percent ?? 0)}%)`
                     : destination === "cloud"
                       ? "Backup & Upload"
                       : "Bắt đầu Backup"}

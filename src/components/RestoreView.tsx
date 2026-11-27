@@ -24,6 +24,7 @@ import type {
   ConflictPolicy,
   ConversationSummary,
   LocalArchiveEntry,
+  OperationProgress,
   PathMapping,
   RestoreDryRunPlan,
   RestoreMode,
@@ -31,6 +32,7 @@ import type {
   RunningStatus,
 } from "../types";
 import { formatBytes, formatDateTime, shortId } from "../utils";
+import { ProgressPanel } from "./ProgressPanel";
 
 interface RestoreViewProps {
   localArchives: LocalArchiveEntry[];
@@ -42,6 +44,8 @@ interface RestoreViewProps {
   running: RunningStatus | null;
   customDataDir?: string;
   customBackupDir?: string;
+  activeProgress: OperationProgress | null;
+  onResetProgress: () => void;
   onPreviewArchiveConv: (
     archivePath: string,
     password: string | null,
@@ -61,6 +65,8 @@ export function RestoreView({
   running,
   customDataDir,
   customBackupDir,
+  activeProgress,
+  onResetProgress,
   onPreviewArchiveConv,
   onRestoreDone,
   onNotify,
@@ -83,6 +89,7 @@ export function RestoreView({
   const [createSafetySnapshot, setCreateSafetySnapshot] = useState(true);
   const [dryPlan, setDryPlan] = useState<RestoreDryRunPlan | null>(null);
   const [busy, setBusy] = useState(false);
+  const [executing, setExecuting] = useState(false);
 
   const loadArchive = async (pathToLoad: string, pw?: string) => {
     if (!pathToLoad) return;
@@ -151,6 +158,7 @@ export function RestoreView({
   const handleDownloadCloudAndInspect = async () => {
     const entry = cloudArchives.find((c) => c.fileId === selectedCloudId);
     if (!entry) return;
+    onResetProgress();
     setDownloadingCloud(true);
     try {
       const localPath = await api.cloudDownloadArchive(
@@ -166,6 +174,7 @@ export function RestoreView({
       onNotify("error", `Lỗi tải từ Google Drive: ${String(err)}`);
     } finally {
       setDownloadingCloud(false);
+      onResetProgress();
     }
   };
 
@@ -196,14 +205,16 @@ export function RestoreView({
 
   const handleExecute = async () => {
     if (!inspected) return;
-    setBusy(true);
+    onResetProgress();
+    setExecuting(true);
     try {
       const res = await api.executeRestore(buildOptions(), customDataDir, customBackupDir);
       onRestoreDone(res);
     } catch (err) {
       onNotify("error", String(err));
     } finally {
-      setBusy(false);
+      setExecuting(false);
+      onResetProgress();
     }
   };
 
@@ -326,6 +337,14 @@ export function RestoreView({
               <span>{downloadingCloud ? "Đang tải về..." : "Tải về & Mở kiểm tra"}</span>
             </button>
           </div>
+        )}
+
+        {downloadingCloud && (
+          <ProgressPanel
+            progress={activeProgress}
+            fallbackLabel="Đang tải file backup từ Google Drive..."
+            accent="sky"
+          />
         )}
 
         {needsPassword && (
@@ -536,10 +555,18 @@ export function RestoreView({
                 </div>
               )}
 
+              {executing && (
+                <ProgressPanel
+                  progress={activeProgress}
+                  fallbackLabel="Đang khôi phục dữ liệu Antigravity App..."
+                  accent="indigo"
+                />
+              )}
+
               <div className="flex gap-2 pt-1">
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={busy || executing}
                   onClick={handleDryRun}
                   className="flex-1 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3 py-2.5 text-[12.5px] font-medium text-slate-200 hover:bg-white/[0.08] disabled:opacity-50"
                 >
@@ -549,6 +576,7 @@ export function RestoreView({
                   type="button"
                   disabled={
                     busy ||
+                    executing ||
                     !!running?.isRunning ||
                     (mode === "merge" && selectedIds.size === 0)
                   }
@@ -556,7 +584,11 @@ export function RestoreView({
                   className="flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-indigo-500 px-3 py-2.5 text-[12.5px] font-semibold text-white hover:bg-indigo-400 disabled:cursor-not-allowed disabled:opacity-45"
                 >
                   <RotateCcw size={14} />
-                  <span>{busy ? "Đang khôi phục..." : "Thực thi Khôi phục"}</span>
+                  <span className="tabular-nums">
+                    {executing
+                      ? `Đang khôi phục (${Math.round(activeProgress?.percent ?? 0)}%)`
+                      : "Thực thi Khôi phục"}
+                  </span>
                 </button>
               </div>
             </div>

@@ -1,18 +1,22 @@
 use agybak_core::archive::{inspect_archive, BackupProfile};
-use agybak_core::backup::{run_backup, BackupOptions};
+use agybak_core::backup::{run_backup_with_progress, BackupOptions};
 use agybak_core::cloud::{
-    backup_and_upload, delete_drive_archive, download_drive_archive, get_cloud_status,
-    import_google_client_secret_json, list_drive_archives, login_google_drive,
-    logout_google_drive, upload_archive_to_drive,
+    backup_and_upload_with_progress, delete_drive_archive, download_drive_archive_with_progress,
+    get_cloud_status, import_google_client_secret_json, list_drive_archives, login_google_drive,
+    logout_google_drive, upload_archive_to_drive_with_progress,
 };
 use agybak_core::export::{export_conversation, ExportFormat};
 use agybak_core::paths::{AntigravityPaths, PathMapping};
 use agybak_core::preview::load_conversation_preview;
-use agybak_core::restore::{execute_restore, plan_restore, ConflictPolicy, RestoreMode, RestoreOptions};
+use agybak_core::progress::OperationProgress;
+use agybak_core::restore::{
+    execute_restore_with_progress, plan_restore, ConflictPolicy, RestoreMode, RestoreOptions,
+};
 use agybak_core::scan_system;
 use anyhow::Result;
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
+use std::io::Write;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -252,6 +256,23 @@ fn parse_mappings(raw: &[String]) -> Result<Vec<PathMapping>> {
     Ok(out)
 }
 
+fn print_cli_progress(json_mode: bool, p: &OperationProgress) {
+    if json_mode {
+        return;
+    }
+    let detail = p
+        .detail
+        .as_deref()
+        .map(|d| format!(" ({})", d))
+        .unwrap_or_default();
+    if p.stage == "done" {
+        eprintln!("\r[100.0%] {}{}        ", p.message, detail);
+    } else {
+        eprint!("\r[{:>5.1}%] {}{}        ", p.percent, p.message, detail);
+        let _ = std::io::stderr().flush();
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = resolve_paths(cli.data_dir)?;
@@ -295,7 +316,7 @@ fn main() -> Result<()> {
                     .default_backup_dir
                     .join(format!("antigravity-backup-{}.agybak", ts))
             });
-            let res = run_backup(
+            let res = run_backup_with_progress(
                 &paths,
                 &BackupOptions {
                     output_path,
@@ -306,6 +327,7 @@ fn main() -> Result<()> {
                     retention_keep: keep,
                     note,
                 },
+                &|p| print_cli_progress(cli.json, &p),
             )?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res)?);
@@ -401,7 +423,9 @@ fn main() -> Result<()> {
                     );
                 }
             } else {
-                let res = execute_restore(&paths, &opts)?;
+                let res = execute_restore_with_progress(&paths, &opts, &|p| {
+                    print_cli_progress(cli.json, &p);
+                })?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 } else {
@@ -490,7 +514,7 @@ fn main() -> Result<()> {
                 let output_path = paths
                     .default_backup_dir
                     .join(format!("antigravity-backup-{}.agybak", ts));
-                let res = backup_and_upload(
+                let res = backup_and_upload_with_progress(
                     &paths,
                     &BackupOptions {
                         output_path,
@@ -502,6 +526,7 @@ fn main() -> Result<()> {
                         note,
                     },
                     keep_local,
+                    &|p| print_cli_progress(cli.json, &p),
                 )?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -513,11 +538,16 @@ fn main() -> Result<()> {
                 }
             }
             CloudCommands::Upload { archive, password } => {
-                let uploaded = upload_archive_to_drive(&archive, password.as_deref())?;
+                let uploaded =
+                    upload_archive_to_drive_with_progress(&archive, password.as_deref(), &|p| {
+                        print_cli_progress(cli.json, &p);
+                    })?;
                 println!("Uploaded {} -> Drive ID {}", uploaded.name, uploaded.file_id);
             }
             CloudCommands::Download { file_id, out } => {
-                let saved = download_drive_archive(&file_id, &out)?;
+                let saved = download_drive_archive_with_progress(&file_id, &out, &|p| {
+                    print_cli_progress(cli.json, &p);
+                })?;
                 println!("Downloaded to {}", saved.display());
             }
             CloudCommands::Delete { file_id } => {
