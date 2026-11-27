@@ -22,6 +22,10 @@ Cross-platform (**Windows** & **Linux**) desktop GUI and CLI tool to safely back
   - `Standard` *(default)*: Full DBs + entire `brain/<uuid>/` directory (artifacts, images, step logs).
   - `Full`: Includes `sidecar_data/` and `scratch/`.
 - **Integrity & Optional Encryption:** `.agybak` archives use `.tar.zst` compression with per-file SHA-256 verification (`manifest.json`) and optional **AES-256-GCM + Argon2id** password encryption.
+- **Local & Google Drive Cloud Backup:**
+  - Save `.agybak` snapshots locally or use one-click **Backup & Upload** to Google Drive (`Antigravity Backups` folder).
+  - Uses OAuth 2.0 PKCE + local refresh token persistence (`cloud_auth.json`) so you authorize Google Drive once and subsequent uploads/restores run automatically without re-signing in.
+  - Streams uploads in 8 MiB resumable chunks (`drive.file` least-privilege scope) and lets you list, download, and restore Cloud backups directly from the UI or CLI.
 - **Built-in Chat Preview & Export:** Read conversations directly from live storage or inside `.agybak` archives (supporting both `transcript.jsonl` and Protobuf `steps` fallback) and export to **Markdown** or **JSON**.
 
 ---
@@ -89,6 +93,12 @@ agybak restore ./backup.agybak --mode merge --ids <uuid1>,<uuid2> \
 
 # Export a conversation directly from an archive to Markdown
 agybak export <uuid> --archive ./backup.agybak --format md --out ./chat.md
+
+# Cloud (Google Drive) commands
+agybak cloud import-client ./client_secret_desktop.json
+agybak cloud login
+agybak cloud backup-upload --profile standard --keep-local
+agybak cloud list
 ```
 
 ---

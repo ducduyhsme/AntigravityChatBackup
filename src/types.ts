@@ -1,4 +1,5 @@
 export type BackupProfile = "lite" | "standard" | "full";
+export type BackupDestination = "local" | "cloud";
 export type RestoreMode = "full" | "merge";
 export type ConflictPolicy = "skip" | "overwrite" | "keepNewer";
 export type ExportFormat = "markdown" | "json";
@@ -178,4 +179,32 @@ export interface AppSettings {
   customBackupDir: string;
   defaultProfile: BackupProfile;
   defaultRetentionKeep: number;
+}
+
+export interface CloudStatus {
+  hasOauthClient: boolean;
+  clientIdPreview: string | null;
+  connected: boolean;
+  userEmail: string | null;
+  driveFolderId: string | null;
+  authFilePath: string;
+}
+
+export interface CloudArchiveEntry {
+  fileId: string;
+  name: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  webViewLink: string | null;
+  sourceOs: string | null;
+  conversationCount: number | null;
+  profile: string | null;
+  encrypted: boolean;
+  note: string | null;
+}
+
+export interface BackupAndUploadResult {
+  backup: BackupResult;
+  cloudFile: CloudArchiveEntry;
+  keptLocalCopy: boolean;
 }

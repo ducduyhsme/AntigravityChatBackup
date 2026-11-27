@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod backup;
+pub mod cloud;
 pub mod error;
 pub mod export;
 pub mod paths;

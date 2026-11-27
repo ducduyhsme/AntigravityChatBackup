@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ArchiveInspectResult,
+  BackupAndUploadResult,
   BackupOptions,
   BackupResult,
+  CloudArchiveEntry,
+  CloudStatus,
   ConversationPreview,
   ExportFormat,
   RestoreDryRunPlan,
@@ -108,5 +111,69 @@ export const api = {
 
   openFolder(path: string): Promise<void> {
     return invoke("cmd_open_folder", { path });
+  },
+
+  cloudStatus(): Promise<CloudStatus> {
+    return invoke("cmd_cloud_status");
+  },
+
+  cloudSaveOAuthClient(clientId: string, clientSecret: string): Promise<CloudStatus> {
+    return invoke("cmd_cloud_save_oauth_client", { clientId, clientSecret });
+  },
+
+  cloudImportClientJson(jsonPath: string): Promise<CloudStatus> {
+    return invoke("cmd_cloud_import_client_json", { jsonPath });
+  },
+
+  cloudLogin(clientId?: string | null, clientSecret?: string | null): Promise<CloudStatus> {
+    return invoke("cmd_cloud_login", {
+      clientId: clientId || null,
+      clientSecret: clientSecret || null,
+    });
+  },
+
+  cloudLogout(): Promise<CloudStatus> {
+    return invoke("cmd_cloud_logout");
+  },
+
+  cloudListArchives(): Promise<CloudArchiveEntry[]> {
+    return invoke("cmd_cloud_list_archives");
+  },
+
+  cloudUploadExisting(archivePath: string, password?: string | null): Promise<CloudArchiveEntry> {
+    return invoke("cmd_cloud_upload_existing", {
+      archivePath,
+      password: password || null,
+    });
+  },
+
+  cloudBackupAndUpload(
+    options: BackupOptions,
+    keepLocalCopy: boolean,
+    customDataDir?: string,
+    customBackupDir?: string,
+  ): Promise<BackupAndUploadResult> {
+    return invoke("cmd_cloud_backup_and_upload", {
+      customDataDir: customDataDir || null,
+      customBackupDir: customBackupDir || null,
+      options,
+      keepLocalCopy,
+    });
+  },
+
+  cloudDownloadArchive(
+    fileId: string,
+    fileName: string,
+    customBackupDir?: string,
+  ): Promise<string> {
+    return invoke("cmd_cloud_download_archive", {
+      fileId,
+      fileName,
+      customBackupDir: customBackupDir || null,
+    });
+  },
+
+  cloudDeleteArchive(fileId: string): Promise<void> {
+    return invoke("cmd_cloud_delete_archive", { fileId });
   },
 };

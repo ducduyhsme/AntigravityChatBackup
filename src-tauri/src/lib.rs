@@ -2,6 +2,12 @@ use agybak_core::archive::{
     extract_conversation_for_preview, inspect_archive, ArchiveInspectResult,
 };
 use agybak_core::backup::{run_backup, BackupOptions, BackupResult};
+use agybak_core::cloud::{
+    backup_and_upload, delete_drive_archive, download_drive_archive, get_cloud_status,
+    import_google_client_secret_json, list_drive_archives, login_google_drive,
+    logout_google_drive, save_oauth_client_credentials, upload_archive_to_drive,
+    BackupAndUploadResult, CloudArchiveEntry, CloudStatus,
+};
 use agybak_core::export::{export_conversation, ExportFormat};
 use agybak_core::paths::AntigravityPaths;
 use agybak_core::preview::{load_conversation_preview, ConversationPreview};
@@ -192,6 +198,118 @@ async fn cmd_open_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn cmd_cloud_status() -> Result<CloudStatus, String> {
+    tokio::task::spawn_blocking(move || get_cloud_status().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_save_oauth_client(
+    client_id: String,
+    client_secret: String,
+) -> Result<CloudStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        save_oauth_client_credentials(&client_id, &client_secret).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_import_client_json(json_path: String) -> Result<CloudStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        let raw = fs::read_to_string(&json_path).map_err(|e| e.to_string())?;
+        import_google_client_secret_json(&raw).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_login(
+    client_id: Option<String>,
+    client_secret: Option<String>,
+) -> Result<CloudStatus, String> {
+    tokio::task::spawn_blocking(move || {
+        login_google_drive(client_id.as_deref(), client_secret.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_logout() -> Result<CloudStatus, String> {
+    tokio::task::spawn_blocking(move || logout_google_drive().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_list_archives() -> Result<Vec<CloudArchiveEntry>, String> {
+    tokio::task::spawn_blocking(move || list_drive_archives().map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_upload_existing(
+    archive_path: String,
+    password: Option<String>,
+) -> Result<CloudArchiveEntry, String> {
+    tokio::task::spawn_blocking(move || {
+        upload_archive_to_drive(&PathBuf::from(archive_path), password.as_deref())
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_backup_and_upload(
+    custom_data_dir: Option<String>,
+    custom_backup_dir: Option<String>,
+    options: BackupOptions,
+    keep_local_copy: bool,
+) -> Result<BackupAndUploadResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths = resolve_paths(custom_data_dir, custom_backup_dir)?;
+        backup_and_upload(&paths, &options, keep_local_copy).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_download_archive(
+    file_id: String,
+    file_name: String,
+    custom_backup_dir: Option<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let paths = resolve_paths(None, custom_backup_dir)?;
+        let safe_name = PathBuf::from(&file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cloud-backup.agybak")
+            .to_string();
+        let dest = paths.default_backup_dir.join(safe_name);
+        let saved = download_drive_archive(&file_id, &dest).map_err(|e| e.to_string())?;
+        Ok(saved.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn cmd_cloud_delete_archive(file_id: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || delete_drive_archive(&file_id).map_err(|e| e.to_string()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -207,6 +325,16 @@ pub fn run() {
             cmd_export_conversation,
             cmd_delete_archive,
             cmd_open_folder,
+            cmd_cloud_status,
+            cmd_cloud_save_oauth_client,
+            cmd_cloud_import_client_json,
+            cmd_cloud_login,
+            cmd_cloud_logout,
+            cmd_cloud_list_archives,
+            cmd_cloud_upload_existing,
+            cmd_cloud_backup_and_upload,
+            cmd_cloud_download_archive,
+            cmd_cloud_delete_archive,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

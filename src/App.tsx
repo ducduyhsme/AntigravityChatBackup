@@ -10,7 +10,11 @@ import { SettingsView } from "./components/SettingsView";
 import { type NavTab, Sidebar } from "./components/Sidebar";
 import type {
   AppSettings,
+  BackupAndUploadResult,
+  BackupDestination,
   BackupResult,
+  CloudArchiveEntry,
+  CloudStatus,
   ConversationSummary,
   LocalArchiveEntry,
   RestoreResult,
@@ -45,9 +49,15 @@ export function App() {
   const [settings, setSettings] = useState<AppSettings>(loadSettings);
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
   const [overview, setOverview] = useState<SystemOverview | null>(null);
+  const [cloudStatus, setCloudStatus] = useState<CloudStatus | null>(null);
+  const [cloudArchives, setCloudArchives] = useState<CloudArchiveEntry[]>([]);
+  const [cloudLoading, setCloudLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
-  const [backupModalIds, setBackupModalIds] = useState<string[] | null | undefined>(undefined);
+  const [backupModalState, setBackupModalState] = useState<{
+    ids: string[] | null;
+    destination: BackupDestination;
+  } | null>(null);
   const [previewTarget, setPreviewTarget] = useState<{
     conv: ConversationSummary;
     archivePath?: string | null;
@@ -64,29 +74,95 @@ export function App() {
     }, 5500);
   }, []);
 
+  const refreshCloudArchives = useCallback(async () => {
+    setCloudLoading(true);
+    try {
+      const files = await api.cloudListArchives();
+      setCloudArchives(files);
+    } catch (err) {
+      notify("error", `Không lấy được danh sách Google Drive: ${String(err)}`);
+    } finally {
+      setCloudLoading(false);
+    }
+  }, [notify]);
+
   const refresh = useCallback(async () => {
     setRefreshing(true);
     try {
-      const res = await api.scanSystem(settings.customDataDir, settings.customBackupDir);
-      setOverview(res);
+      const [sys, cloud] = await Promise.all([
+        api.scanSystem(settings.customDataDir, settings.customBackupDir),
+        api.cloudStatus(),
+      ]);
+      setOverview(sys);
+      setCloudStatus(cloud);
+      if (cloud.connected) {
+        void refreshCloudArchives();
+      } else {
+        setCloudArchives([]);
+      }
     } catch (err) {
       notify("error", `Không thể quét dữ liệu Antigravity: ${String(err)}`);
     } finally {
       setRefreshing(false);
     }
-  }, [settings.customDataDir, settings.customBackupDir, notify]);
+  }, [settings.customDataDir, settings.customBackupDir, notify, refreshCloudArchives]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const handleBackupSuccess = (res: BackupResult) => {
-    setBackupModalIds(undefined);
+  const handleCloudStatusChange = (next: CloudStatus) => {
+    setCloudStatus(next);
+    if (next.connected) {
+      void refreshCloudArchives();
+    } else {
+      setCloudArchives([]);
+    }
+  };
+
+  const handleBackupLocalSuccess = (res: BackupResult) => {
+    setBackupModalState(null);
     notify(
       "success",
       `Đã tạo bản backup (${res.conversationCount} cuộc trò chuyện, ${formatBytes(res.archiveSizeBytes)}).`,
     );
     void refresh();
+  };
+
+  const handleBackupCloudSuccess = (res: BackupAndUploadResult) => {
+    setBackupModalState(null);
+    notify(
+      "success",
+      `Đã Backup & Upload "${res.cloudFile.name}" (${formatBytes(res.cloudFile.sizeBytes)}) lên Google Drive.`,
+    );
+    void refresh();
+  };
+
+  const handleUploadLocalArchive = async (arch: LocalArchiveEntry) => {
+    notify("success", `Đang upload ${arch.fileName} lên Google Drive...`);
+    try {
+      const uploaded = await api.cloudUploadExisting(arch.path, null);
+      notify("success", `Đã upload xong ${uploaded.name} lên Google Drive.`);
+      void refreshCloudArchives();
+    } catch (err) {
+      notify("error", `Lỗi upload: ${String(err)}`);
+    }
+  };
+
+  const handleDownloadAndRestoreCloud = async (entry: CloudArchiveEntry) => {
+    notify("success", `Đang tải ${entry.name} từ Google Drive...`);
+    try {
+      const savedPath = await api.cloudDownloadArchive(
+        entry.fileId,
+        entry.name,
+        settings.customBackupDir,
+      );
+      setRestoreInitialArchive(savedPath);
+      setActiveTab("restore");
+      void refresh();
+    } catch (err) {
+      notify("error", `Lỗi tải từ Drive: ${String(err)}`);
+    }
   };
 
   const handleDeleteArchive = async (arch: LocalArchiveEntry) => {
@@ -96,6 +172,16 @@ export function App() {
       void refresh();
     } catch (err) {
       notify("error", `Không xóa được file: ${String(err)}`);
+    }
+  };
+
+  const handleDeleteCloudArchive = async (entry: CloudArchiveEntry) => {
+    try {
+      await api.cloudDeleteArchive(entry.fileId);
+      notify("success", `Đã xóa ${entry.name} trên Google Drive`);
+      void refreshCloudArchives();
+    } catch (err) {
+      notify("error", `Không xóa được file trên Drive: ${String(err)}`);
     }
   };
 
@@ -133,24 +219,40 @@ export function App() {
         ) : activeTab === "dashboard" ? (
           <DashboardView
             overview={overview}
-            onOpenBackupModal={(ids) => setBackupModalIds(ids)}
+            cloudStatus={cloudStatus}
+            cloudArchives={cloudArchives}
+            cloudLoading={cloudLoading}
+            onRefreshCloud={() => void refreshCloudArchives()}
+            onOpenBackupModal={(ids, destination = "local") =>
+              setBackupModalState({ ids, destination })
+            }
             onOpenArchiveForRestore={(arch) => {
               setRestoreInitialArchive(arch.path);
               setActiveTab("restore");
             }}
+            onDownloadAndRestoreCloud={(entry) => void handleDownloadAndRestoreCloud(entry)}
+            onUploadLocalArchive={(arch) => void handleUploadLocalArchive(arch)}
             onDeleteArchive={(arch) => void handleDeleteArchive(arch)}
+            onDeleteCloudArchive={(entry) => void handleDeleteCloudArchive(entry)}
             onOpenFolder={(p) => void api.openFolder(p)}
             onGoToConversations={() => setActiveTab("conversations")}
+            onGoToSettings={() => setActiveTab("settings")}
           />
         ) : activeTab === "conversations" ? (
           <ConversationsView
             conversations={overview.conversations}
             onPreview={(conv) => setPreviewTarget({ conv })}
-            onBackupSelected={(ids) => setBackupModalIds(ids)}
+            onBackupSelected={(ids) =>
+              setBackupModalState({ ids, destination: "local" })
+            }
           />
         ) : activeTab === "restore" ? (
           <RestoreView
             localArchives={overview.localArchives}
+            cloudStatus={cloudStatus}
+            cloudArchives={cloudArchives}
+            cloudLoading={cloudLoading}
+            onRefreshCloud={() => void refreshCloudArchives()}
             initialArchivePath={restoreInitialArchive}
             running={overview.running}
             customDataDir={settings.customDataDir}
@@ -165,22 +267,29 @@ export function App() {
           <SettingsView
             detectedPaths={overview.paths}
             settings={settings}
+            cloudStatus={cloudStatus}
+            onCloudStatusChange={handleCloudStatusChange}
             onSave={handleSaveSettings}
+            onNotify={notify}
           />
         )}
       </main>
 
-      {backupModalIds !== undefined && overview && (
+      {backupModalState && overview && (
         <BackupModal
           defaultBackupDir={overview.paths.defaultBackupDir}
           defaultProfile={settings.defaultProfile}
           defaultRetentionKeep={settings.defaultRetentionKeep}
-          selectedIds={backupModalIds}
+          selectedIds={backupModalState.ids}
           totalCount={overview.conversations.length}
+          initialDestination={backupModalState.destination}
+          cloudStatus={cloudStatus}
           customDataDir={settings.customDataDir}
           customBackupDir={settings.customBackupDir}
-          onClose={() => setBackupModalIds(undefined)}
-          onSuccess={handleBackupSuccess}
+          onCloudStatusChange={handleCloudStatusChange}
+          onClose={() => setBackupModalState(null)}
+          onSuccessLocal={handleBackupLocalSuccess}
+          onSuccessCloud={handleBackupCloudSuccess}
           onError={(m) => notify("error", m)}
         />
       )}

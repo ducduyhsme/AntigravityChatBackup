@@ -31,6 +31,9 @@ pub enum BackupError {
 
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+
+    #[error("Cloud / Google Drive error: {0}")]
+    Cloud(String),
 }
 
 pub type Result<T> = std::result::Result<T, BackupError>;

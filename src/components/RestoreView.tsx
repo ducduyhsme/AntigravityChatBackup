@@ -4,10 +4,14 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckSquare,
+  Cloud,
+  Download,
   Eye,
   FileArchive,
+  HardDrive,
   Lock,
   Plus,
+  RefreshCw,
   RotateCcw,
   Square,
   Trash2,
@@ -15,6 +19,8 @@ import {
 import { api } from "../api";
 import type {
   ArchiveInspectResult,
+  CloudArchiveEntry,
+  CloudStatus,
   ConflictPolicy,
   ConversationSummary,
   LocalArchiveEntry,
@@ -28,6 +34,10 @@ import { formatBytes, formatDateTime, shortId } from "../utils";
 
 interface RestoreViewProps {
   localArchives: LocalArchiveEntry[];
+  cloudStatus: CloudStatus | null;
+  cloudArchives: CloudArchiveEntry[];
+  cloudLoading: boolean;
+  onRefreshCloud: () => void;
   initialArchivePath: string | null;
   running: RunningStatus | null;
   customDataDir?: string;
@@ -43,6 +53,10 @@ interface RestoreViewProps {
 
 export function RestoreView({
   localArchives,
+  cloudStatus,
+  cloudArchives,
+  cloudLoading,
+  onRefreshCloud,
   initialArchivePath,
   running,
   customDataDir,
@@ -51,7 +65,11 @@ export function RestoreView({
   onRestoreDone,
   onNotify,
 }: RestoreViewProps) {
+  const [sourceKind, setSourceKind] = useState<"local" | "cloud">("local");
   const [archivePath, setArchivePath] = useState(initialArchivePath || "");
+  const [selectedCloudId, setSelectedCloudId] = useState("");
+  const [downloadingCloud, setDownloadingCloud] = useState(false);
+
   const [password, setPassword] = useState("");
   const [needsPassword, setNeedsPassword] = useState(false);
   const [inspected, setInspected] = useState<ArchiveInspectResult | null>(null);
@@ -110,6 +128,7 @@ export function RestoreView({
 
   useEffect(() => {
     if (initialArchivePath) {
+      setSourceKind("local");
       setArchivePath(initialArchivePath);
       setPassword("");
       void loadArchive(initialArchivePath, "");
@@ -126,6 +145,27 @@ export function RestoreView({
       setArchivePath(picked);
       setPassword("");
       await loadArchive(picked, "");
+    }
+  };
+
+  const handleDownloadCloudAndInspect = async () => {
+    const entry = cloudArchives.find((c) => c.fileId === selectedCloudId);
+    if (!entry) return;
+    setDownloadingCloud(true);
+    try {
+      const localPath = await api.cloudDownloadArchive(
+        entry.fileId,
+        entry.name,
+        customBackupDir,
+      );
+      setArchivePath(localPath);
+      setPassword("");
+      onNotify("success", `Đã tải ${entry.name} về máy.`);
+      await loadArchive(localPath, "");
+    } catch (err) {
+      onNotify("error", `Lỗi tải từ Google Drive: ${String(err)}`);
+    } finally {
+      setDownloadingCloud(false);
     }
   };
 
@@ -178,7 +218,7 @@ export function RestoreView({
 
   return (
     <div className="space-y-5">
-      {/* Archive picker */}
+      {/* Archive picker (Local or Google Drive) */}
       <div className="card-surface space-y-4 p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -186,60 +226,127 @@ export function RestoreView({
               Khôi phục & Gộp lịch sử từ <code>.agybak</code>
             </h2>
             <p className="mt-0.5 text-[12.5px] text-slate-400">
-              Kiểm tra SHA-256 toàn vẹn, ánh xạ đường dẫn Windows ↔ Linux và tự động tạo bản dự phòng trước khi ghi.
+              Hỗ trợ lấy bản sao lưu từ máy (Local) hoặc tải trực tiếp từ Google Drive Cloud.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={pickFile}
-            className="flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3.5 py-2 text-[13px] font-medium text-slate-200 hover:bg-white/[0.08]"
-          >
-            <FileArchive size={16} />
-            <span>Mở file .agybak khác</span>
-          </button>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSourceKind("local")}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium ${
+                sourceKind === "local"
+                  ? "bg-indigo-500/20 text-indigo-200 ring-1 ring-inset ring-indigo-400/30"
+                  : "bg-white/[0.03] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <HardDrive size={14} />
+              <span>Từ máy</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSourceKind("cloud")}
+              className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[12.5px] font-medium ${
+                sourceKind === "cloud"
+                  ? "bg-sky-500/20 text-sky-200 ring-1 ring-inset ring-sky-400/30"
+                  : "bg-white/[0.03] text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Cloud size={14} />
+              <span>Từ Google Drive</span>
+            </button>
+          </div>
         </div>
 
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
-          <select
-            value={archivePath}
-            onChange={(e) => {
-              setArchivePath(e.target.value);
-              setPassword("");
-              void loadArchive(e.target.value, "");
-            }}
-            className="rounded-xl border border-white/[0.08] bg-[#0B0E16] px-3 py-2 text-[13px] text-slate-100 focus:border-indigo-400/60 focus:outline-none sm:col-span-2"
-          >
-            <option value="">-- Chọn bản backup có sẵn --</option>
-            {localArchives.map((a) => (
-              <option key={a.path} value={a.path}>
-                {a.fileName} ({formatBytes(a.sizeBytes)})
-              </option>
-            ))}
-            {archivePath && !localArchives.some((a) => a.path === archivePath) && (
-              <option value={archivePath}>{archivePath}</option>
-            )}
-          </select>
+        {sourceKind === "local" ? (
+          <div className="flex flex-wrap gap-2.5">
+            <select
+              value={archivePath}
+              onChange={(e) => {
+                setArchivePath(e.target.value);
+                setPassword("");
+                void loadArchive(e.target.value, "");
+              }}
+              className="min-w-[260px] flex-1 rounded-xl border border-white/[0.08] bg-[#0B0E16] px-3 py-2 text-[13px] text-slate-100 focus:border-indigo-400/60 focus:outline-none"
+            >
+              <option value="">-- Chọn bản backup có sẵn --</option>
+              {localArchives.map((a) => (
+                <option key={a.path} value={a.path}>
+                  {a.fileName} ({formatBytes(a.sizeBytes)})
+                </option>
+              ))}
+              {archivePath && !localArchives.some((a) => a.path === archivePath) && (
+                <option value={archivePath}>{archivePath}</option>
+              )}
+            </select>
 
-          {needsPassword && (
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Mật khẩu giải mã..."
-                className="min-w-0 flex-1 rounded-xl border border-amber-500/40 bg-[#0B0E16] px-3 py-2 text-[13px] text-slate-100 focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={() => void loadArchive(archivePath, password)}
-                className="flex items-center gap-1 rounded-xl bg-amber-500 px-3 py-2 text-[12.5px] font-semibold text-slate-950 hover:bg-amber-400"
-              >
-                <Lock size={14} />
-                <span>Mở</span>
-              </button>
-            </div>
-          )}
-        </div>
+            <button
+              type="button"
+              onClick={pickFile}
+              className="flex items-center gap-2 rounded-xl border border-white/[0.1] bg-white/[0.04] px-3.5 py-2 text-[13px] font-medium text-slate-200 hover:bg-white/[0.08]"
+            >
+              <FileArchive size={16} />
+              <span>Mở file .agybak khác</span>
+            </button>
+          </div>
+        ) : !cloudStatus?.connected ? (
+          <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16] px-4 py-3 text-[13px] text-slate-400">
+            Bạn chưa đăng nhập Google Drive. Vui lòng kết nối tài khoản ở tab <strong>Cài đặt</strong> hoặc nút <strong>Backup & Upload</strong>.
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2.5">
+            <select
+              value={selectedCloudId}
+              onChange={(e) => setSelectedCloudId(e.target.value)}
+              className="min-w-[260px] flex-1 rounded-xl border border-white/[0.08] bg-[#0B0E16] px-3 py-2 text-[13px] text-slate-100 focus:border-sky-400/60 focus:outline-none"
+            >
+              <option value="">-- Chọn file trên Google Drive ({cloudArchives.length}) --</option>
+              {cloudArchives.map((c) => (
+                <option key={c.fileId} value={c.fileId}>
+                  {c.name} ({formatBytes(c.sizeBytes)})
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={cloudLoading}
+              onClick={onRefreshCloud}
+              className="flex items-center gap-1.5 rounded-xl border border-white/[0.09] bg-white/[0.04] px-3 py-2 text-[12.5px] text-slate-200 hover:bg-white/[0.08]"
+            >
+              <RefreshCw size={14} className={cloudLoading ? "animate-spin" : ""} />
+              <span>Làm mới</span>
+            </button>
+            <button
+              type="button"
+              disabled={!selectedCloudId || downloadingCloud}
+              onClick={() => void handleDownloadCloudAndInspect()}
+              className="flex items-center gap-1.5 rounded-xl bg-sky-500 px-3.5 py-2 text-[13px] font-semibold text-slate-950 hover:bg-sky-400 disabled:opacity-45"
+            >
+              <Download size={15} />
+              <span>{downloadingCloud ? "Đang tải về..." : "Tải về & Mở kiểm tra"}</span>
+            </button>
+          </div>
+        )}
+
+        {needsPassword && (
+          <div className="flex max-w-md gap-2">
+            <input
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="File đã mã hóa — nhập mật khẩu giải mã..."
+              className="min-w-0 flex-1 rounded-xl border border-amber-500/40 bg-[#0B0E16] px-3 py-2 text-[13px] text-slate-100 focus:outline-none"
+            />
+            <button
+              type="button"
+              onClick={() => void loadArchive(archivePath, password)}
+              className="flex items-center gap-1 rounded-xl bg-amber-500 px-3.5 py-2 text-[12.5px] font-semibold text-slate-950 hover:bg-amber-400"
+            >
+              <Lock size={14} />
+              <span>Mở</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {running?.isRunning && (
@@ -274,7 +381,6 @@ export function RestoreView({
                 </span>
               </div>
 
-              {/* Mode */}
               <div>
                 <label className="mb-1.5 block text-[12.5px] font-medium text-slate-300">
                   Chế độ khôi phục
@@ -394,7 +500,6 @@ export function RestoreView({
                 )}
               </div>
 
-              {/* Toggles */}
               <div className="space-y-2">
                 {inspected.manifest.includesUiLayout && (
                   <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-slate-300">
@@ -418,7 +523,6 @@ export function RestoreView({
                 </label>
               </div>
 
-              {/* Dry-run & Execute */}
               {dryPlan && (
                 <div className="rounded-xl border border-white/[0.08] bg-[#0B0E16] p-3 text-[12px] text-slate-300">
                   <div className="font-semibold text-slate-100">

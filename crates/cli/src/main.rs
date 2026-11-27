@@ -1,5 +1,10 @@
 use agybak_core::archive::{inspect_archive, BackupProfile};
 use agybak_core::backup::{run_backup, BackupOptions};
+use agybak_core::cloud::{
+    backup_and_upload, delete_drive_archive, download_drive_archive, get_cloud_status,
+    import_google_client_secret_json, list_drive_archives, login_google_drive,
+    logout_google_drive, upload_archive_to_drive,
+};
 use agybak_core::export::{export_conversation, ExportFormat};
 use agybak_core::paths::{AntigravityPaths, PathMapping};
 use agybak_core::preview::load_conversation_preview;
@@ -169,6 +174,60 @@ enum Commands {
         #[arg(long)]
         password: Option<String>,
     },
+
+    /// Manage Google Drive Cloud backups and authentication
+    Cloud {
+        #[command(subcommand)]
+        action: CloudCommands,
+    },
+}
+
+#[derive(Subcommand)]
+enum CloudCommands {
+    /// Show Google Drive connection and OAuth client status
+    Status,
+    /// Import a Google Cloud OAuth client_secret_*.json file
+    ImportClient { json_path: PathBuf },
+    /// Sign in with Google via browser (saves refresh token locally)
+    Login {
+        #[arg(long)]
+        client_id: Option<String>,
+        #[arg(long)]
+        client_secret: Option<String>,
+    },
+    /// Sign out and clear stored Google Drive tokens
+    Logout,
+    /// List `.agybak` backups stored in Google Drive
+    List,
+    /// Create a backup and upload it automatically to Google Drive
+    BackupUpload {
+        #[arg(long, value_enum, default_value_t = ProfileArg::Standard)]
+        profile: ProfileArg,
+        #[arg(long, value_delimiter = ',')]
+        ids: Option<Vec<String>>,
+        #[arg(long)]
+        include_ui_layout: bool,
+        #[arg(long)]
+        password: Option<String>,
+        #[arg(long)]
+        keep_local: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Upload an existing local `.agybak` file to Google Drive
+    Upload {
+        archive: PathBuf,
+        #[arg(long)]
+        password: Option<String>,
+    },
+    /// Download a `.agybak` backup from Google Drive by file ID
+    Download {
+        file_id: String,
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Delete a `.agybak` backup from Google Drive by file ID
+    Delete { file_id: String },
 }
 
 fn resolve_paths(override_data_dir: Option<PathBuf>) -> Result<AntigravityPaths> {
@@ -370,6 +429,102 @@ fn main() -> Result<()> {
             )?;
             println!("Exported to {}", out.display());
         }
+        Commands::Cloud { action } => match action {
+            CloudCommands::Status => {
+                let st = get_cloud_status()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                } else {
+                    println!(
+                        "OAuth Client: {} | Connected: {} | Account: {}",
+                        st.has_oauth_client,
+                        st.connected,
+                        st.user_email.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            CloudCommands::ImportClient { json_path } => {
+                let raw = std::fs::read_to_string(json_path)?;
+                let st = import_google_client_secret_json(&raw)?;
+                println!("Imported OAuth Client ({})", st.client_id_preview.unwrap_or_default());
+            }
+            CloudCommands::Login {
+                client_id,
+                client_secret,
+            } => {
+                let st = login_google_drive(client_id.as_deref(), client_secret.as_deref())?;
+                println!(
+                    "Connected Google Drive as {}",
+                    st.user_email.unwrap_or_else(|| "authenticated user".into())
+                );
+            }
+            CloudCommands::Logout => {
+                logout_google_drive()?;
+                println!("Signed out from Google Drive.");
+            }
+            CloudCommands::List => {
+                let files = list_drive_archives()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&files)?);
+                } else {
+                    for f in files {
+                        println!(
+                            "  - {} | {} ({:.2} MB) | {}",
+                            f.file_id,
+                            f.name,
+                            f.size_bytes as f64 / 1_048_576.0,
+                            f.modified_at
+                        );
+                    }
+                }
+            }
+            CloudCommands::BackupUpload {
+                profile,
+                ids,
+                include_ui_layout,
+                password,
+                keep_local,
+                note,
+            } => {
+                let ts = Utc::now().format("%Y%m%d_%H%M%S");
+                let output_path = paths
+                    .default_backup_dir
+                    .join(format!("antigravity-backup-{}.agybak", ts));
+                let res = backup_and_upload(
+                    &paths,
+                    &BackupOptions {
+                        output_path,
+                        profile: profile.into(),
+                        selected_ids: ids,
+                        include_ui_layout,
+                        password,
+                        retention_keep: None,
+                        note,
+                    },
+                    keep_local,
+                )?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&res)?);
+                } else {
+                    println!(
+                        "Backup & Upload done: {} (Drive ID: {})",
+                        res.cloud_file.name, res.cloud_file.file_id
+                    );
+                }
+            }
+            CloudCommands::Upload { archive, password } => {
+                let uploaded = upload_archive_to_drive(&archive, password.as_deref())?;
+                println!("Uploaded {} -> Drive ID {}", uploaded.name, uploaded.file_id);
+            }
+            CloudCommands::Download { file_id, out } => {
+                let saved = download_drive_archive(&file_id, &out)?;
+                println!("Downloaded to {}", saved.display());
+            }
+            CloudCommands::Delete { file_id } => {
+                delete_drive_archive(&file_id)?;
+                println!("Deleted Drive file {}", file_id);
+            }
+        },
     }
 
     Ok(())
