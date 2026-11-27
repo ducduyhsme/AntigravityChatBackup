@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -754,10 +755,40 @@ fn build_http_client() -> Result<Client> {
 fn open_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/c", "start", "", url])
-            .spawn()
-            .map_err(|e| BackupError::Cloud(format!("Failed to launch browser: {}", e)))?;
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: *mut std::ffi::c_void,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+
+        // Use ShellExecuteW directly so cmd.exe never splits URL query parameters on `&`
+        let op: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+        let file: Vec<u16> = OsStr::new(url).encode_wide().chain(Some(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        if res <= 32 {
+            return Err(BackupError::Cloud(format!(
+                "Failed to launch browser (ShellExecuteW code {})",
+                res
+            )));
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -795,7 +826,7 @@ fn wait_for_oauth_callback(
         match listener.accept() {
             Ok((mut stream, _addr)) => {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let mut req_buf = [0u8; 4096];
+                let mut req_buf = [0u8; 8192];
                 let n = stream.read(&mut req_buf).unwrap_or(0);
                 let req_str = String::from_utf8_lossy(&req_buf[..n]);
                 let first_line = req_str.lines().next().unwrap_or("");
@@ -879,8 +910,6 @@ fn oauth_html_page(ok: bool, message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn parses_google_installed_client_secret_json() {
         let sample = r#"{
